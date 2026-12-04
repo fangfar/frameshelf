@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 import workbench_media as media
+import video_sources
 
 
 POST_ID = '1234567890123456789'
@@ -31,6 +32,53 @@ class Response(io.BytesIO):
 
 
 class WorkbenchMedia(unittest.TestCase):
+    def test_normalizes_supported_video_links(self):
+        cases = {
+            'https://bilibili.com/video/BV1GJ411x7h7?p=2&tracking=1': 'https://www.bilibili.com/video/BV1GJ411x7h7?p=2',
+            'https://youtu.be/jNQXAC9IVRw?t=22': 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+            'https://www.youtube.com/shorts/jNQXAC9IVRw': 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+            'https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9': 'https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9',
+            'https://www.tiktok.com/@creator/video/6718335390845095173': 'https://www.tiktok.com/@creator/video/6718335390845095173',
+            'https://player.vimeo.com/video/76979871': 'https://vimeo.com/76979871',
+        }
+        for link, canonical in cases.items():
+            with self.subTest(link=link):
+                self.assertEqual(media.work_url(f'查看 {link}。'), canonical)
+
+    def test_external_extractor_returns_video_and_cover_without_downloading(self):
+        url = 'https://www.bilibili.com/video/BV1GJ411x7h7'
+        cover = 'https://i0.hdslb.com/bfs/example.jpg'
+        payload = json.dumps({'id': 'BV1GJ411x7h7', 'uploader': '测试作者', 'title': '测试视频',
+                              'thumbnail': cover.replace('https:', 'http:')})
+
+        def short_response(short, allowed, *_):
+            self.assertTrue(allowed(url))
+            self.assertFalse(allowed('https://vimeo.com/76979871'))
+            self.assertFalse(allowed('http://127.0.0.1/video/BV1GJ411x7h7'))
+            return Response(b'', url)
+
+        with (patch.object(video_sources, 'run_ytdlp', return_value=payload) as extract,
+              patch.object(media, 'open_public', side_effect=short_response)):
+            work = media.resolve('在这里打开 https://b23.tv/example')
+        extract.assert_called_once_with(url, ('--dump-single-json', '--skip-download'), 45)
+        self.assertEqual((work['platform'], work['source']), ('B站', url))
+        self.assertEqual([(item['id'], item['url']) for item in work['items']], [('video', url), ('cover', cover)])
+        self.assertFalse(media.external_cover('https://i0.hdslb.com.example.org/img.jpg', 'B站'))
+
+    def test_external_download_is_validated_before_publish(self):
+        link = 'https://vimeo.com/76979871'
+        item = {'url': link, 'kind': 'video', 'video_source': True}
+
+        def fake_download(url, args, timeout, **kwargs):
+            self.assertEqual(url, link)
+            folder = Path(args[args.index('--paths') + 1])
+            (folder / args[args.index('--output') + 1]).write_bytes(b'not a video')
+
+        with TemporaryDirectory() as directory, patch.object(video_sources, 'run_ytdlp', side_effect=fake_download):
+            output = Path(directory) / 'staged.tmp'
+            with self.assertRaisesRegex(ValueError, '不完整'):
+                media.fetch_asset(item, output)
+
     def test_resolves_video_and_cover_from_shared_page(self):
         work = {'aweme_id': POST_ID, 'desc': '示例视频', 'author': {'nickname': '示例作者'},
                 'video': {'play_addr': {'url_list': ['https://example.com/video.mp4', VIDEO_URL]},

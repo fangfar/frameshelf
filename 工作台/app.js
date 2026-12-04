@@ -384,7 +384,6 @@ function selectView(nextView, resetGallery = true) {
   $('local-category').value = Object.keys(routes).find((key) => routes[key] === view) || 'all';
   $('posewear-catalog').hidden = !showsPoseWear();
   $('import-open').hidden = [routes.review, routes.trash, routes.pending, routes.archive, routes.draft, routes.negatives].includes(view);
-  $('media-open').hidden = view !== routes.negatives;
   $('archive-tools').hidden = view !== routes.archive;
   $('workflow-tools').hidden = !workflowStage();
   const inLibrary = showsPoseWear() || !nonLibraryViews.includes(view);
@@ -1343,14 +1342,14 @@ $('media-form').onsubmit = async (event) => {
   resetMediaResults();
   mediaBusy = true;
   syncMediaControls();
-  mediaStatus.textContent = '正在解析抖音作品…';
+  mediaStatus.textContent = '正在解析作品…';
   try {
-    const {token, title, author, folder, items} = await updatePhoto('media/parse', {text});
+    const {token, title, author, platform, folder, items} = await updatePhoto('media/parse', {text});
     mediaToken = token;
     mediaFolder = folder;
     mediaItems = items.map(showMediaResult);
     $('media-work-title').textContent = title;
-    $('media-author').textContent = author;
+    $('media-author').textContent = [platform, author].filter(Boolean).join(' · ');
     $('media-folder').textContent = '保存到 ' + folder;
     $('media-items').replaceChildren(...mediaItems.map((item) => item.row));
     $('media-results').hidden = !mediaItems.length;
@@ -1413,7 +1412,9 @@ mediaViewFiles.onclick = () => {
   folders.clear();
   folders.add(mediaFolder);
   mediaDialog.close();
-  loadWorkflow('negatives', 1);
+  workflowPages.negatives = 1;
+  if (location.hash === '#negatives') loadWorkflow('negatives');
+  else location.hash = 'negatives';
 };
 
 function renderApproval(scope, action, cards, items, makeCard, payloadFor, reload) {
@@ -1537,6 +1538,7 @@ async function loadWorkflow(stage, page = workflowPages[stage], refreshCounts = 
     workflowPages[stage] = result.page;
     const total = result.total ?? result.counts[stage];
     $('count').textContent = total + (stage === 'negatives' ? ' 个文件' : ' 张');
+    videoFrameObserver.disconnect();
     if (stage === 'draft') {
       renderApproval('workflow', 'archive', $('workflow-cards'), result.items,
         (item) => workflowCard(stage, item), archiveApproval, () => loadWorkflow(stage));
@@ -1652,21 +1654,47 @@ function workflowCard(stage, item) {
 const videoDialog = $('video-preview');
 const videoPlayer = $('video-preview-player');
 const videoStatus = $('video-preview-status');
+const videoFrameObserver = new IntersectionObserver((entries) => {
+  for (const {target, isIntersecting} of entries) {
+    if (!isIntersecting) continue;
+    videoFrameObserver.unobserve(target);
+    target.src = target.dataset.source;
+  }
+}, {rootMargin: '120px'});
+
+function videoFrame(source) {
+  const frame = element('video', '', {class: 'video-card-media', preload: 'metadata', playsinline: '',
+    tabindex: '-1', 'aria-hidden': 'true', 'data-source': source + '#t=0.1'});
+  frame.muted = true;
+  frame.onerror = () => { frame.hidden = true; };
+  videoFrameObserver.observe(frame);
+  return frame;
+}
 
 function videoCard(item) {
   const name = item.title || item.name;
   const card = element('article', '', {class: 'card archive-card video-card'});
-  const open = button('播放视频', () => {
+  const open = button('', () => {
     $('video-preview-title').textContent = name;
     const download = $('video-preview-download');
     download.href = item.url;
     download.download = item.name;
     videoStatus.hidden = true;
+    if (item.poster) videoPlayer.poster = item.poster;
+    else videoPlayer.removeAttribute('poster');
     videoPlayer.src = item.url;
     videoDialog.showModal();
     videoPlayer.play().catch(() => {});
   }, {class: 'video-card-open', 'aria-label': '播放视频 ' + name});
-  if (item.poster) open.prepend(photo(item.poster, ''));
+  if (item.poster) {
+    const cover = photo(item.poster, '');
+    cover.className = 'video-card-media';
+    cover.onerror = () => cover.replaceWith(videoFrame(item.url));
+    open.append(cover);
+  } else {
+    open.append(videoFrame(item.url));
+  }
+  open.append(element('span', '播放视频', {class: 'video-card-play'}));
   card.append(open, element('span', name));
   const group = item.id.split('/').slice(1, -1).join(' / ');
   if (group) card.append(element('span', group));

@@ -11,6 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from PIL import Image, ImageOps
 
 from douyin_common import USER_AGENT, dom_author, dom_images, dom_video, extract_urls, meta_info, page_title, pick_image_url
+import video_sources
 
 
 PAGE_HOSTS = {'douyin.com', 'www.douyin.com', 'm.douyin.com', 'iesdouyin.com', 'www.iesdouyin.com'}
@@ -60,8 +61,12 @@ def work_url(text):
         raise ValueError('请输入一条抖音作品链接或分享文案。')
     urls = set()
     for url in extract_urls(text):
-        parts = page_parts(url.split('#', 1)[0])
+        url = url.split('#', 1)[0]
+        parts = page_parts(url)
         if not parts:
+            external = video_sources.work_url(https_parts(url))
+            if external:
+                urls.add(external)
             continue
         post = POST_PATH.fullmatch(parts.path)
         if post:
@@ -69,7 +74,7 @@ def work_url(text):
         else:
             urls.add(urlunsplit(('https', SHORT_HOST, parts.path.rstrip('/') + '/', '', '')))
     if len(urls) != 1:
-        raise ValueError('请粘贴一条抖音视频或图文作品链接。')
+        raise ValueError('请粘贴一条支持平台的作品链接或分享文案。')
     return urls.pop()
 
 
@@ -80,6 +85,12 @@ def asset_url(url, kind):
     hosts = PHOTO_HOSTS if kind == 'photo' else VIDEO_HOSTS
     return any(parts.hostname == host or parts.hostname.endswith('.' + host) for host in hosts) or (
         kind == 'video' and parts.hostname in PLAY_HOSTS and parts.path.rstrip('/') in ('/aweme/v1/play', '/aweme/v1/playwm'))
+
+
+def external_cover(url, platform):
+    parts = https_parts(url)
+    return bool(parts and any(parts.hostname == host or parts.hostname.endswith('.' + host)
+                              for name, _, hosts in video_sources.SITES.values() if name == platform for host in hosts))
 
 
 def open_public(url, allowed, accept, deadline, referer=None):
@@ -334,6 +345,22 @@ def resolve_browser(post):
 
 def resolve(text):
     url = work_url(text)
+    if not page_parts(url):
+        host = urlsplit(url).hostname
+        if destination := video_sources.SHORT_HOSTS.get(host):
+            def allowed(candidate):
+                normalized = video_sources.work_url(https_parts(candidate))
+                return bool(normalized and urlsplit(normalized).hostname in (host, destination))
+
+            try:
+                with open_public(url, allowed, 'text/html', monotonic() + 15) as response:
+                    url = video_sources.work_url(https_parts(response.geturl()))
+            except (OSError, ValueError, HTTPException) as error:
+                raise ValueError('无法打开短链接，请试试作品页面的完整地址。') from error
+            if urlsplit(url).hostname != destination:
+                raise ValueError('短链接没有指向公开作品，请试试作品页面的完整地址。')
+        return video_sources.resolve(url, external_cover)
+
     direct = POST_PATH.fullmatch(urlsplit(url).path)
     candidates = [f'https://www.iesdouyin.com/share/{direct[1]}/{direct[2]}/', url] if direct else [url]
     seen = set()
@@ -361,9 +388,9 @@ def resolve(text):
         reached = True
         result = parse_work_page(output.getvalue().decode('utf-8', 'replace'), post.groups())
         if result:
-            return result
+            return {**result, 'platform': '抖音'}
     if known_post and (result := resolve_browser(known_post)):
-        return result
+        return {**result, 'platform': '抖音'}
     if reached:
         raise ValueError('这个作品页面没有可下载的公开视频或照片，作品可能已下架或需要登录。')
     raise ValueError('无法打开抖音作品，请确认链接仍有效，并检查电脑能否访问抖音。')
@@ -373,9 +400,15 @@ def transfer_asset(item, stream):
     kind = item['kind']
     is_video = kind == 'video'
     deadline = monotonic() + (180 if is_video else 30)
+    platform = item.get('platform')
+    referer = next((f'https://{host}/' for host, (name, _, _) in video_sources.SITES.items() if name == platform),
+                   'https://www.douyin.com/')
+
+    def allowed(url):
+        return external_cover(url, platform) if platform else asset_url(url, kind)
+
     try:
-        with open_public(item['url'], lambda url: asset_url(url, kind), '*/*', deadline,
-                         referer='https://www.douyin.com/') as response:
+        with open_public(item['url'], allowed, '*/*', deadline, referer=referer) as response:
             copy_response(response, stream, VIDEO_LIMIT if is_video else PHOTO_LIMIT, deadline)
     except (URLError, TimeoutError, ConnectionError, HTTPException) as error:
         raise ValueError(MEDIA_ERROR) from error
@@ -430,6 +463,10 @@ def inspect_video(stream):
 
 
 def fetch_asset(item, destination):
+    if item.get('video_source'):
+        video_sources.download(item['url'], destination, VIDEO_LIMIT)
+        with destination.open('rb') as stream:
+            return inspect_video(stream)
     with destination.open('w+b') as stream:
         transfer_asset(item, stream)
         return inspect_video(stream) if item['kind'] == 'video' else inspect_image(stream)
