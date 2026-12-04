@@ -6,7 +6,6 @@ import json
 import os
 import re
 import socket
-import sys
 import webbrowser
 from collections import OrderedDict, defaultdict
 from contextlib import ExitStack
@@ -26,8 +25,8 @@ from zipfile import ZipFile
 from PIL import Image, ImageOps
 
 
-WEB = Path(__file__).resolve().parent / '工作台'
-ROOT = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else WEB.parent
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / '工作台'
 DATA = ROOT / '工作台数据'
 METADATA = DATA / '素材记录'
 INDEX_DATA = DATA / '素材索引'

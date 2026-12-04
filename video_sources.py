@@ -52,20 +52,16 @@ def work_url(parts):
 
 
 def run_ytdlp(url, arguments, timeout, *, format_selector=None):
-    if getattr(sys, 'frozen', False):
-        command = [str(Path(__file__).resolve().with_name('yt-dlp.exe'))]
-    else:
-        if find_spec('yt_dlp') is None:
-            raise ValueError('请先运行 python -m pip install -U "yt-dlp[default]"，再解析此平台。')
-        executable = Path(sys.executable)
-        if os.name == 'nt' and executable.name.lower() == 'pythonw.exe':
-            executable = executable.with_name('python.exe')
-        command = [str(executable), '-m', 'yt_dlp']
+    if find_spec('yt_dlp') is None:
+        raise ValueError('请先运行 python -m pip install -U "yt-dlp[default]"，再解析此平台。')
     host = urlsplit(url).hostname
     platform, extractor, _ = SITES[host]
-    command.extend(['--ignore-config', '--no-plugin-dirs', '--no-cache-dir',
+    executable = Path(sys.executable)
+    if os.name == 'nt' and executable.name.lower() == 'pythonw.exe':
+        executable = executable.with_name('python.exe')
+    command = [str(executable), '-m', 'yt_dlp', '--ignore-config', '--no-plugin-dirs', '--no-cache-dir',
                '--no-playlist', '--no-progress', '--encoding', 'utf-8', '--use-extractors', extractor,
-               '--socket-timeout', '12', '--retries', '1', '--extractor-retries', '1'])
+               '--socket-timeout', '12', '--retries', '1', '--extractor-retries', '1']
     if host == 'www.youtube.com' and shutil.which('node'):
         command.extend(('--js-runtimes', 'node'))
     if format_selector:
