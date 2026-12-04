@@ -58,6 +58,7 @@
           </select>
           <button type="button" id="density" aria-pressed="false" title="切换紧凑排列">紧凑排列</button>
           <button type="button" id="import-open">保存原图</button>
+          <button type="button" class="primary" id="media-open" aria-haspopup="dialog" hidden>解析视频</button>
         </div>
       </div>
       <nav id="navigation" aria-label="素材库分类">
@@ -205,6 +206,46 @@
       <button type="button" data-close aria-label="关闭照片预览">×</button>
     </div>
     <div class="image-stage"><img id="photo-preview-image" alt=""></div>
+  </dialog>
+  <dialog id="video-preview" aria-labelledby="video-preview-title">
+    <div class="dialog-bar">
+      <h2 id="video-preview-title">视频预览</h2>
+      <a id="video-preview-download" download>下载视频</a>
+      <button type="button" data-close aria-label="关闭视频预览">×</button>
+    </div>
+    <div class="image-stage">
+      <video id="video-preview-player" controls playsinline></video>
+      <p id="video-preview-status" role="status" hidden>无法在浏览器中播放。可以下载视频后在本机打开。</p>
+    </div>
+  </dialog>
+  <dialog id="media-dialog" aria-labelledby="media-title">
+    <div class="dialog-bar">
+      <h2 id="media-title">解析视频</h2>
+      <button type="button" data-close aria-label="关闭解析视频">×</button>
+    </div>
+    <div class="media-dialog-body">
+      <form id="media-form">
+        <label class="field" for="media-text">抖音作品链接或分享文案</label>
+        <textarea id="media-text" rows="3" maxlength="4000" required autofocus></textarea>
+        <button type="submit" class="primary" id="media-parse">解析作品</button>
+      </form>
+      <section id="media-results" aria-labelledby="media-work-title" hidden>
+        <header class="media-result-heading">
+          <div>
+            <h3 id="media-work-title"></h3>
+            <p id="media-author"></p>
+            <p id="media-folder"></p>
+          </div>
+          <button type="button" id="media-select-all">全选</button>
+        </header>
+        <ul id="media-items"></ul>
+        <div class="actions">
+          <button type="button" class="primary" id="media-save" disabled>下载所选到底片</button>
+          <button type="button" id="media-view-files" hidden>查看本次文件</button>
+        </div>
+      </section>
+      <p id="media-status" role="status"></p>
+    </div>
   </dialog>
   <dialog id="review-folder-dialog" aria-labelledby="review-folder-title">
     <header class="folder-heading">

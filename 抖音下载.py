@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 import requests
 from PIL import Image
 
+from douyin_common import USER_AGENT, extract_urls, pick_image_url
+
 try:
     from playwright.sync_api import sync_playwright
 except ImportError:
@@ -29,12 +31,9 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / '工作台数据'
 DEFAULT_OUT = ROOT / '待审查原图' / '抖音'
 DEFAULT_PROFILE = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'DouyinDownload' / 'chrome-profile'
-USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 HEADERS = {'User-Agent': USER_AGENT, 'Referer': 'https://www.douyin.com/'}
 POST_API = '/aweme/v1/web/aweme/post/'
 IMAGE_SUFFIX = ('.webp', '.jpg', '.jpeg', '.png')
-IMAGE_HOSTS = ('.douyinpic.com', '.byteimg.com')
 
 
 def log(message):
@@ -45,21 +44,6 @@ def clean_name(text, fallback):
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', ' ', str(text or ''))
     text = re.sub(r'\s+', ' ', text).strip(' .')
     return text[:48] or fallback
-
-
-def extract_urls(text):
-    urls = re.findall(r'https?://[^\s\u3000<>"\']+', text)
-    return [url.rstrip('.,;:!?，。；：！？、）》」』') for url in urls]
-
-
-def pick_image_url(image):
-    for key in ('watermark_free_download_url_list', 'url_list'):
-        for url in image.get(key) or []:
-            if isinstance(url, str) and url.startswith('https://'):
-                host = (urlsplit(url).hostname or '').lower()
-                if host.endswith(IMAGE_HOSTS):
-                    return url
-    return ''
 
 
 def suffix_for(url):
