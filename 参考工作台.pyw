@@ -64,6 +64,8 @@ RECORDS = DATA / '审核记录'
 RECORD_FILE = '记录.json'
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif'}
 VIDEO_EXTENSION = '.mp4'
+VIDEO_MIME_TYPES = {VIDEO_EXTENSION: 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
+                    '.mov': 'video/quicktime', '.ogv': 'video/ogg'}
 MEDIA_SESSIONS = OrderedDict()
 MEDIA_SESSION_LOCK = Lock()
 MEDIA_DOWNLOAD_LOCK = Lock()
@@ -110,7 +112,7 @@ def photo_paths(root):
 def workflow_paths(folder):
     if folder != ROOT / NEGATIVES:
         return photo_paths(folder)
-    extensions = EXTENSIONS | {VIDEO_EXTENSION}
+    extensions = EXTENSIONS | VIDEO_MIME_TYPES.keys()
     return (relative for relative, _ in files_under(folder)
             if os.path.splitext(relative)[1].lower() in extensions)
 
@@ -520,7 +522,7 @@ def image_path(relative, pending=False, trash=False):
 
 def negative_video_path(relative):
     path = ROOT / relative
-    if (not path.is_relative_to(ROOT / NEGATIVES) or path.suffix.lower() != VIDEO_EXTENSION
+    if (not path.is_relative_to(ROOT / NEGATIVES) or path.suffix.lower() not in VIDEO_MIME_TYPES
             or path.resolve() != path or not path.is_file()):
         raise FileNotFoundError(relative)
     return path
@@ -1661,11 +1663,12 @@ def workflow_page(query):
     for relative in items[(page - 1) * size:page * size]:
         photo = folder / relative
         metadata = read_sidecar(photo)
-        if stage == 'negatives' and photo.suffix.lower() == VIDEO_EXTENSION:
+        if stage == 'negatives' and photo.suffix.lower() in VIDEO_MIME_TYPES:
             identifier = photo.relative_to(ROOT).as_posix()
             visible.append({'kind': 'video', 'id': identifier, 'name': photo.name,
                             'url': url(identifier, 'video'), 'title': metadata.get('title', ''),
-                            'source': metadata.get('source', ''), **photo_file_info(photo.stat())})
+                            'source': metadata.get('source', ''), 'poster': video_poster(photo),
+                            **photo_file_info(photo.stat())})
             continue
         item = review_photo(photo, details=metadata)
         record = {}
@@ -1678,6 +1681,16 @@ def workflow_page(query):
     return {**result, 'total': len(items), 'page': page, 'pages': pages, 'items': visible}
 
 
+def video_poster(video):
+    stems = (video.stem, '封面') if video.stem == '视频' else (video.stem,)
+    for stem in stems:
+        for extension in sorted(EXTENSIONS):
+            candidate = video.with_name(stem + extension)
+            if candidate.is_file() and candidate.resolve() == candidate:
+                return url(candidate.relative_to(ROOT).as_posix(), 'thumb')
+    return ''
+
+
 def parse_media(data):
     import workbench_media
 
@@ -1685,7 +1698,8 @@ def parse_media(data):
     author_folder = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', work['author']).strip(' .')[:48].rstrip(' .') or '未知作者'
     if PureWindowsPath(author_folder).is_reserved():
         author_folder = '_' + author_folder
-    folder = ROOT / NEGATIVES / '抖音' / author_folder / work['post_id']
+    platform = work['platform']
+    folder = ROOT / NEGATIVES / platform / author_folder / work['post_id']
     token = uuid4().hex
     items = {}
     public_items = []
@@ -1710,7 +1724,7 @@ def parse_media(data):
             MEDIA_SESSIONS.popitem(last=False)
         MEDIA_SESSIONS[token] = {**work, 'items': items, 'expires': now + MEDIA_SESSION_SECONDS}
     return {'token': token, 'title': work['title'], 'author': work['author'],
-            'folder': folder.relative_to(ROOT).as_posix(), 'items': public_items}
+            'platform': platform, 'folder': folder.relative_to(ROOT).as_posix(), 'items': public_items}
 
 
 def media_session(token):
@@ -2039,7 +2053,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             remaining = max(0, last - first + 1)
             self.send_response(206 if header is not None else 200)
-            self.send_header('Content-Type', 'video/mp4')
+            self.send_header('Content-Type', VIDEO_MIME_TYPES[path.suffix.lower()])
             self.send_header('Content-Length', str(remaining))
             self.send_header('Accept-Ranges', 'bytes')
             self.send_header('Cache-Control', 'no-store')

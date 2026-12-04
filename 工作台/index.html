@@ -14,6 +14,7 @@
     <div class="rail-footer">
       <button type="button" id="directory-toggle" aria-expanded="false" aria-controls="workflow-nav">目录</button>
       <button type="button" id="theme" aria-label="切换深浅色">深色</button>
+      <button type="button" id="media-open" aria-haspopup="dialog" aria-controls="media-dialog">解析视频</button>
       <button type="button" class="primary" id="studio-open">生图组合 <span id="picked-count">0</span></button>
     </div>
   </header>
@@ -58,7 +59,6 @@
           </select>
           <button type="button" id="density" aria-pressed="false" title="切换紧凑排列">紧凑排列</button>
           <button type="button" id="import-open">保存原图</button>
-          <button type="button" class="primary" id="media-open" aria-haspopup="dialog" hidden>解析视频</button>
         </div>
       </div>
       <nav id="navigation" aria-label="素材库分类">
@@ -225,8 +225,9 @@
     </div>
     <div class="media-dialog-body">
       <form id="media-form">
-        <label class="field" for="media-text">抖音作品链接或分享文案</label>
-        <textarea id="media-text" rows="3" maxlength="4000" required autofocus></textarea>
+        <label class="field" for="media-text">作品链接或分享文案</label>
+        <textarea id="media-text" rows="3" maxlength="4000" aria-describedby="media-supported" required autofocus></textarea>
+        <p class="hint" id="media-supported">支持抖音、B站、小红书、YouTube、TikTok 和 Vimeo 的公开作品。</p>
         <button type="submit" class="primary" id="media-parse">解析作品</button>
       </form>
       <section id="media-results" aria-labelledby="media-work-title" hidden>

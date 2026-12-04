@@ -29,7 +29,7 @@ class MediaWorkbench(unittest.TestCase):
         self.video = b'\x00\x00\x00\x18ftypmp42video for range tests'
         self.fail_cover = True
         self.resolver = SimpleNamespace(resolve=Mock(return_value={
-            'post_id': '123456789', 'source': 'https://www.douyin.com/video/123456789',
+            'post_id': '123456789', 'source': 'https://www.douyin.com/video/123456789', 'platform': '抖音',
             'title': '测试作品', 'author': '作者/别名', 'items': [
                 {'id': 'video', 'kind': 'video', 'label': '视频', 'url': 'https://video.example/'},
                 {'id': 'cover', 'kind': 'photo', 'label': '封面', 'url': 'https://cover.example/'},
@@ -91,6 +91,7 @@ class MediaWorkbench(unittest.TestCase):
         self.assertTrue(items[cover['path']]['thumb'].startswith('/thumb/'))
         video_item = items[video['path']]
         self.assertEqual((video_item['kind'], video_item['title']), ('video', '测试作品'))
+        self.assertEqual(video_item['poster'], items[cover['path']]['thumb'])
         with self.request(video_item['url'], headers={'Range': 'bytes=4-7'}) as response:
             self.assertEqual(response.status, 206)
             self.assertEqual(response.headers['Content-Range'], f'bytes 4-7/{len(self.video)}')
