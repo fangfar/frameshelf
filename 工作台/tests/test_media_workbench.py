@@ -1,16 +1,20 @@
+import io
 import json
 import runpy
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from threading import Thread
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+from PIL import Image
+
+
+VIDEO = b'\x00\x00\x00\x18ftypmp42video for range tests'
+FOLDER = '底片/作品/第一组'
 
 
 class MediaWorkbench(unittest.TestCase):
@@ -26,19 +30,12 @@ class MediaWorkbench(unittest.TestCase):
         thread.start()
         self.addCleanup(server.shutdown)
         self.base = f'http://127.0.0.1:{server.server_port}'
-        self.video = b'\x00\x00\x00\x18ftypmp42video for range tests'
-        self.fail_cover = True
-        self.resolver = SimpleNamespace(resolve=Mock(return_value={
-            'post_id': '123456789', 'source': 'https://www.douyin.com/video/123456789', 'platform': '抖音',
-            'title': '测试作品', 'author': '作者/别名', 'items': [
-                {'id': 'video', 'kind': 'video', 'label': '视频', 'url': 'https://video.example/'},
-                {'id': 'cover', 'kind': 'photo', 'label': '封面', 'url': 'https://cover.example/'},
-                {'id': 'photo-01', 'kind': 'photo', 'label': '照片 1', 'url': 'https://photo.example/'},
-            ],
-        }), fetch_asset=Mock(side_effect=self.fetch), preview_asset=Mock(return_value=b'preview'))
-        modules = patch.dict(sys.modules, workbench_media=self.resolver)
-        modules.start()
-        self.addCleanup(modules.stop)
+
+    def write(self, relative, data):
+        file = self.root / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+        return file
 
     def request(self, path, payload=None, headers=None):
         headers = dict(headers or {})
@@ -48,68 +45,70 @@ class MediaWorkbench(unittest.TestCase):
             body = json.dumps(payload).encode()
         return urlopen(Request(self.base + path, body, headers), timeout=5)
 
-    def read_json(self, path, payload=None):
-        with self.request(path, payload) as response:
+    def read_json(self, path):
+        with self.request(path) as response:
             return json.load(response)
 
-    def fetch(self, item, staged):
-        if item['kind'] == 'video':
-            staged.write_bytes(self.video)
-            return '.mp4'
-        if item['id'] == 'cover' and self.fail_cover:
-            staged.write_bytes(b'partial download')
-            raise ValueError('下载中断')
-        staged.write_bytes(b'photo')
-        return '.webp'
+    def test_local_video_and_photo_share_workflow(self):
+        video = f'{FOLDER}/视频.mp4'
+        cover = f'{FOLDER}/封面.png'
+        source = 'https://www.douyin.com/video/123456789'
+        self.write(video, VIDEO)
+        details = {'title': '测试作品', 'source': source}
+        self.write(f'工作台数据/素材记录/{video}.json', json.dumps(details).encode())
+        image_path = self.root / cover
+        Image.new('RGB', (16, 12), 'blue').save(image_path)
+        self.write('底片/其他作品/短片.webm', b'other video')
+        self.write('待审查原图/短片.mp4', VIDEO)
 
-    def test_download_only_selected_media_and_retry(self):
-        parsed = self.read_json('/api/media/parse', {'text': '作品分享链接'})
-        self.assertEqual(parsed['folder'], '底片/抖音/作者_别名/123456789')
-        self.assertFalse((self.root / '底片').exists())
-        self.assertEqual({item['id'] for item in parsed['items']}, {'video', 'cover', 'photo-01'})
-        self.assertTrue(all('url' not in item for item in parsed['items']))
-        with self.request(parsed['items'][1]['preview']) as response:
-            self.assertEqual(response.headers.get_content_type(), 'image/jpeg')
-            self.assertEqual(response.read(), b'preview')
-
-        payload = {'token': parsed['token'], 'items': ['video', 'cover']}
-        video, cover = self.read_json('/api/media/download', payload)['items']
-        self.assertEqual((video['status'], cover['status']), ('saved', 'failed'))
-        self.assertEqual(video['path'], f"{parsed['folder']}/视频.mp4")
-        self.assertEqual([path.name for path in (self.root / '底片').rglob('*') if path.is_file()], ['视频.mp4'])
-        self.fail_cover = False
-        video, cover = self.read_json('/api/media/download', payload)['items']
-        self.assertEqual((video['status'], cover['status']), ('existing', 'saved'))
-        self.assertEqual(cover['path'], f"{parsed['folder']}/封面.webp")
-        self.assertEqual([call.args[0]['id'] for call in self.resolver.fetch_asset.call_args_list],
-                         ['video', 'cover', 'cover'])
-
-        query = urlencode({'stage': 'negatives', 'folder': parsed['folder']})
+        query = urlencode({'stage': 'negatives', 'folder': FOLDER})
         workflow = self.read_json('/api/workflow?' + query)
-        self.assertEqual(workflow['counts']['negatives'], 2)
+        self.assertEqual((workflow['total'], workflow['counts']['negatives'], workflow['counts']['original']), (2, 3, 0))
         items = {item['id']: item for item in workflow['items']}
-        self.assertTrue(items[cover['path']]['thumb'].startswith('/thumb/'))
-        video_item = items[video['path']]
-        self.assertEqual((video_item['kind'], video_item['title']), ('video', '测试作品'))
-        self.assertEqual(video_item['poster'], items[cover['path']]['thumb'])
-        with self.request(video_item['url'], headers={'Range': 'bytes=4-7'}) as response:
+        video_item = items[video]
+        self.assertEqual((video_item['kind'], video_item['title'], video_item['source']), ('video', '测试作品', source))
+        self.assertEqual(video_item['poster'], items[cover]['thumb'])
+        with self.request(video_item['poster']) as response:
+            self.assertEqual(response.headers.get_content_type(), 'image/jpeg')
+            with Image.open(io.BytesIO(response.read())) as image:
+                self.assertEqual(image.size, (16, 12))
+        with self.request(items[cover]['url']) as response:
+            self.assertEqual(response.headers.get_content_type(), 'image/png')
+            self.assertEqual(response.read(), image_path.read_bytes())
+
+    def test_local_video_full_read_and_byte_range(self):
+        video = '底片/作品/短片.mp4'
+        self.write(video, VIDEO)
+        path = '/video/' + quote(video)
+        with self.request(path) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), 'video/mp4')
+            self.assertEqual(response.headers['Accept-Ranges'], 'bytes')
+            self.assertEqual(response.read(), VIDEO)
+        with self.request(path, headers={'Range': 'bytes=4-7'}) as response:
             self.assertEqual(response.status, 206)
-            self.assertEqual(response.headers['Content-Range'], f'bytes 4-7/{len(self.video)}')
+            self.assertEqual(response.headers['Content-Range'], f'bytes 4-7/{len(VIDEO)}')
             self.assertEqual(response.read(), b'ftyp')
         with self.assertRaises(HTTPError) as invalid_range:
-            self.request(video_item['url'], headers={'Range': 'bytes=1000-'})
-        self.assertEqual(invalid_range.exception.code, 416)
-        invalid_range.exception.close()
+            self.request(path, headers={'Range': 'bytes=1000-'})
+        with invalid_range.exception as response:
+            self.assertEqual(response.code, 416)
+            self.assertEqual(response.headers['Content-Range'], f'bytes */{len(VIDEO)}')
+        self.write('待审查原图/短片.mp4', VIDEO)
+        with self.assertRaises(HTTPError) as outside_library:
+            self.request('/video/' + quote('待审查原图/短片.mp4'))
+        with outside_library.exception as response:
+            self.assertEqual(response.code, 404)
 
-    def test_unknown_item_cannot_download(self):
-        parsed = self.read_json('/api/media/parse', {'text': '作品分享链接'})
-        payload = {'token': parsed['token'], 'items': ['https://example.com/video.mp4']}
-        with self.assertRaises(HTTPError) as invalid_item:
-            self.request('/api/media/download', payload)
-        self.assertEqual(invalid_item.exception.code, 400)
-        invalid_item.exception.close()
-        self.resolver.fetch_asset.assert_not_called()
-        self.assertFalse((self.root / '底片').exists())
+    def test_removed_online_media_endpoints_are_unavailable(self):
+        for path, payload in (('/api/media/parse', {'text': '作品分享链接'}),
+                              ('/api/media/download', {'token': 'demo', 'items': ['video']}),
+                              ('/media-preview/demo/cover', None)):
+            with self.subTest(path=path):
+                with self.assertRaises(HTTPError) as unavailable:
+                    self.request(path, payload)
+                with unavailable.exception as response:
+                    self.assertIn(response.code, (403, 404))
 
 
 if __name__ == '__main__':

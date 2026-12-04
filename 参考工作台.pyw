@@ -1,24 +1,25 @@
 import argparse
 import base64
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 import socket
+import sys
 import webbrowser
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path, PureWindowsPath
-from tempfile import NamedTemporaryFile
-from threading import BoundedSemaphore, Lock, Timer
-from time import monotonic
+from pathlib import Path
+from threading import Lock, Timer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -63,15 +64,8 @@ UNIQUE_PATH = (FINAL, '独有照片')
 RECORDS = DATA / '审核记录'
 RECORD_FILE = '记录.json'
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif'}
-VIDEO_EXTENSION = '.mp4'
-VIDEO_MIME_TYPES = {VIDEO_EXTENSION: 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
+VIDEO_MIME_TYPES = {'.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
                     '.mov': 'video/quicktime', '.ogv': 'video/ogg'}
-MEDIA_SESSIONS = OrderedDict()
-MEDIA_SESSION_LOCK = Lock()
-MEDIA_DOWNLOAD_LOCK = Lock()
-MEDIA_PREVIEW_SLOTS = BoundedSemaphore(4)
-MEDIA_SESSION_SECONDS = 30 * 60
-MEDIA_SESSION_LIMIT = 12
 FILTERS = ('全部图片', '未审查', '已评分', '待删除', '待复核', '待改名', '有库外原图', '无匹配原图',
            '待生成素材', '已生成素材')
 MATERIAL_KINDS = ('姿势', '服饰', '人脸', MOOD)
@@ -1691,119 +1685,6 @@ def video_poster(video):
     return ''
 
 
-def parse_media(data):
-    import workbench_media
-
-    work = workbench_media.resolve(data.get('text'))
-    author_folder = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', work['author']).strip(' .')[:48].rstrip(' .') or '未知作者'
-    if PureWindowsPath(author_folder).is_reserved():
-        author_folder = '_' + author_folder
-    platform = work['platform']
-    folder = ROOT / NEGATIVES / platform / author_folder / work['post_id']
-    token = uuid4().hex
-    items = {}
-    public_items = []
-    has_cover = any(item['id'] == 'cover' for item in work['items'])
-    for item in work['items']:
-        item_id = item['id']
-        is_video = item['kind'] == 'video'
-        name = {'video': '视频', 'cover': '封面'}.get(item_id, item_id.replace('photo-', '照片-', 1))
-        target = folder / name
-        items[item_id] = {**item, 'target': target}
-        public = {key: item[key] for key in ('id', 'kind', 'label')}
-        if not is_video or has_cover:
-            preview_id = 'cover' if is_video else item_id
-            public['preview'] = f'/media-preview/{token}/{preview_id}'
-        public_items.append(public)
-    now = monotonic()
-    with MEDIA_SESSION_LOCK:
-        while MEDIA_SESSIONS:
-            oldest = next(iter(MEDIA_SESSIONS.values()))
-            if oldest['expires'] > now and len(MEDIA_SESSIONS) < MEDIA_SESSION_LIMIT:
-                break
-            MEDIA_SESSIONS.popitem(last=False)
-        MEDIA_SESSIONS[token] = {**work, 'items': items, 'expires': now + MEDIA_SESSION_SECONDS}
-    return {'token': token, 'title': work['title'], 'author': work['author'],
-            'platform': platform, 'folder': folder.relative_to(ROOT).as_posix(), 'items': public_items}
-
-
-def media_session(token):
-    with MEDIA_SESSION_LOCK:
-        session = MEDIA_SESSIONS.get(token) if isinstance(token, str) else None
-        if session and session['expires'] > monotonic():
-            return session
-    raise ValueError('解析结果已过期，请重新解析作品链接。')
-
-
-def media_preview(token, item_id):
-    import workbench_media
-
-    item = media_session(token)['items'].get(item_id)
-    if not item or item['kind'] != 'photo':
-        raise ValueError('找不到这张预览图。')
-    with MEDIA_PREVIEW_SLOTS:
-        return workbench_media.preview_asset(item)
-
-
-def save_media_item(work, item):
-    import workbench_media
-
-    target = item['target']
-    suffixes = (VIDEO_EXTENSION,) if item['kind'] == 'video' else sorted(EXTENSIONS)
-    if not target.is_relative_to(ROOT / NEGATIVES) or target.resolve() != target:
-        raise ValueError('底片保存位置无效。')
-    for suffix in suffixes:
-        existing = target.with_suffix(suffix)
-        if existing.resolve() != existing:
-            raise ValueError('底片保存位置无效。')
-        if existing.is_file() and existing.stat().st_size > 0:
-            return 'existing', existing.relative_to(ROOT).as_posix()
-    library = ROOT / NEGATIVES
-    library.mkdir(exist_ok=True)
-    with NamedTemporaryFile(dir=library, suffix='.tmp', delete=False) as file:
-        staged = Path(file.name)
-    try:
-        suffix = workbench_media.fetch_asset(item, staged)
-        if suffix not in suffixes:
-            raise ValueError('暂不支持此文件格式。')
-        destination = target.with_suffix(suffix)
-        with ARCHIVE_LOCK, ExitStack() as rollback:
-            if destination.resolve() != destination:
-                raise ValueError('底片保存位置无效。')
-            if destination.is_file() and destination.stat().st_size > 0:
-                return 'existing', destination.relative_to(ROOT).as_posix()
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            details = {'source': work['source'], 'title': work['title'], 'author': work['author'],
-                       'name': f"{work['title']} · {item['label']}"}
-            write_json(metadata_path(destination), details, rollback)
-            staged.replace(destination)
-            rollback.pop_all()
-        return 'saved', destination.relative_to(ROOT).as_posix()
-    finally:
-        staged.unlink(missing_ok=True)
-
-
-def download_media(data):
-    work = media_session(data.get('token'))
-    selected = data.get('items')
-    if (not isinstance(selected, list) or not 1 <= len(selected) <= len(work['items'])
-            or any(not isinstance(item_id, str) or item_id not in work['items'] for item_id in selected)
-            or len(set(selected)) != len(selected)):
-        raise ValueError('请选择要下载的视频或照片。')
-    results = []
-    with MEDIA_DOWNLOAD_LOCK:
-        for item_id in selected:
-            result = {'id': item_id}
-            try:
-                result['status'], result['path'] = save_media_item(work, work['items'][item_id])
-            except ValueError as error:
-                result.update(status='failed', error=str(error))
-            except OSError:
-                result.update(status='failed', error='无法下载或写入文件，请检查网络和底片目录。')
-            results.append(result)
-    return {'items': results}
-
-
 def move_to_trash(data):
     with ARCHIVE_LOCK, ExitStack() as rollback:
         source = active_photo(data.get('id'))
@@ -2082,6 +1963,8 @@ class Handler(BaseHTTPRequestHandler):
             if request.path in static:
                 name, mime = static[request.path]
                 self.send((WEB / name).read_bytes(), mime + '; charset=utf-8')
+            elif request.path == '/api/runtime':
+                self.json({'identity': self.server.identity})
             elif request.path == '/api/catalog':
                 self.json(catalog())
             elif request.path == '/api/library':
@@ -2121,9 +2004,6 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(workflow_page(options) if request.path == '/api/workflow' else photo_lineage(options.get('id', [''])[0]))
             elif request.path.startswith('/video/'):
                 self.send_video(negative_video_path(unquote(request.path.removeprefix('/video/'))))
-            elif request.path.startswith('/media-preview/'):
-                _, _, token, item_id = request.path.split('/', 3)
-                self.send(media_preview(token, item_id), 'image/jpeg')
             elif request.path.startswith(('/image/', '/thumb/', '/pending-image/', '/pending-thumb/', '/trash-image/', '/trash-thumb/')):
                 _, kind, relative = request.path.split('/', 2)
                 path = image_path(unquote(relative), pending=kind.startswith('pending-'), trash=kind.startswith('trash-'))
@@ -2147,8 +2027,7 @@ class Handler(BaseHTTPRequestHandler):
         actions = {'/api/import': import_image, '/api/material': stage_material, '/api/approve': approve_pending,
                    '/api/archive': archive_workspace_output,
                    '/api/review': save_photo_review, '/api/trash': move_to_trash, '/api/restore': restore_photo}
-        media_actions = {'/api/media/parse': parse_media, '/api/media/download': download_media}
-        if self.path not in (*actions, *media_actions, '/api/generate', '/api/composition', '/api/mobile-library') or not self.local_host() or self.headers.get('Origin') != f'http://{self.headers.get("Host")}':
+        if self.path not in (*actions, '/api/generate', '/api/composition', '/api/mobile-library') or not self.local_host() or self.headers.get('Origin') != f'http://{self.headers.get("Host")}':
             self.send_error(403)
             return
         key = self.headers.get('Authorization', '')
@@ -2162,14 +2041,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('请求格式无效。')
-            if self.path in media_actions:
-                try:
-                    self.json(media_actions[self.path](data))
-                except ValueError as error:
-                    self.json({'error': str(error)}, 400)
-                except OSError:
-                    self.json({'error': '暂时无法读取作品，请检查网络后重试。'}, 502)
-            elif self.path in actions:
+            if self.path in actions:
                 try:
                     result = actions[self.path](data)
                     self.json(result if self.path == '/api/review' else {'image': result})
@@ -2213,11 +2085,29 @@ class Handler(BaseHTTPRequestHandler):
 
 class WorkbenchServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != 'nt'
+    identity = ''
 
     def server_bind(self):
         if os.name == 'nt':
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+
+def workbench_identity():
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(ROOT)))
+    with Path(__file__).open('rb') as source:
+        digest.update(hashlib.file_digest(source, 'sha256').digest())
+    return digest.hexdigest()
+
+
+def same_workbench(port, identity):
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(f'http://127.0.0.1:{port}/api/runtime', timeout=1) as response:
+            status = json.loads(response.read(1024))
+    except (OSError, ValueError, HTTPException):
+        return False
+    return isinstance(status, dict) and status.get('identity') == identity
 
 
 if __name__ == '__main__':
@@ -2227,13 +2117,24 @@ if __name__ == '__main__':
     parser.add_argument('--review', action='store_true')
     args = parser.parse_args()
     suffix = '/#review' if args.review else '/'
+    identity = workbench_identity()
     try:
         server = WorkbenchServer(('127.0.0.1', args.port), Handler)
     except OSError as error:
-        if not args.no_browser and getattr(error, 'winerror', None) in (10013, 10048):
+        port_conflict = error.errno == errno.EADDRINUSE or getattr(error, 'winerror', None) in (10013, 10048)
+        if args.no_browser or not port_conflict:
+            raise
+        if same_workbench(args.port, identity):
             webbrowser.open(f'http://127.0.0.1:{args.port}{suffix}')
             raise SystemExit(0)
-        raise
+        message = (f'工作台无法使用本机端口 {args.port}。如果旧工作台仍在运行，请在任务管理器结束'
+                   '对应的 Python 进程，再双击「参考工作台.pyw」。')
+        if os.name == 'nt' and sys.stderr is None:
+            from ctypes import windll
+
+            windll.user32.MessageBoxW(None, message, '绘图参考工作台', 0x30)
+        raise SystemExit(message) from error
+    server.identity = identity
     with server:
         for folder in (*PHOTO_ROOTS, *VIEWS.values(), PENDING):
             path = ROOT / folder if folder in PHOTO_ROOTS else ROOT / LIBRARY / folder
