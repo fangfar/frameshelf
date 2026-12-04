@@ -384,6 +384,7 @@ function selectView(nextView, resetGallery = true) {
   $('local-category').value = Object.keys(routes).find((key) => routes[key] === view) || 'all';
   $('posewear-catalog').hidden = !showsPoseWear();
   $('import-open').hidden = [routes.review, routes.trash, routes.pending, routes.archive, routes.draft, routes.negatives].includes(view);
+  $('media-open').hidden = view !== routes.negatives;
   $('archive-tools').hidden = view !== routes.archive;
   $('workflow-tools').hidden = !workflowStage();
   const inLibrary = showsPoseWear() || !nonLibraryViews.includes(view);
@@ -1281,6 +1282,140 @@ async function updatePhoto(action, payload) {
   return result;
 }
 
+const mediaDialog = $('media-dialog');
+const mediaText = $('media-text');
+const mediaStatus = $('media-status');
+const mediaSelectAll = $('media-select-all');
+const mediaSave = $('media-save');
+const mediaViewFiles = $('media-view-files');
+let mediaToken;
+let mediaFolder;
+let mediaItems = [];
+let mediaBusy = false;
+
+const mediaItemAvailable = (item) => item.result !== 'saved' && item.result !== 'existing';
+
+function syncMediaControls() {
+  const available = mediaItems.filter(mediaItemAvailable);
+  const selected = available.filter((item) => item.box.checked);
+  const allChecked = available.length > 0 && selected.length === available.length;
+  mediaText.disabled = $('media-parse').disabled = mediaBusy;
+  mediaSelectAll.disabled = mediaBusy || !available.length;
+  mediaSelectAll.textContent = allChecked ? '取消全选' : '全选';
+  mediaSave.disabled = mediaBusy || !selected.length;
+  mediaSave.textContent = '下载所选到底片' + (selected.length ? `（${selected.length}）` : '');
+  mediaViewFiles.hidden = available.length === mediaItems.length;
+  mediaViewFiles.disabled = mediaBusy;
+  for (const item of mediaItems) item.box.disabled = mediaBusy || !mediaItemAvailable(item);
+}
+
+function resetMediaResults() {
+  mediaToken = undefined;
+  mediaFolder = undefined;
+  mediaItems = [];
+  $('media-items').replaceChildren();
+  $('media-results').hidden = true;
+  mediaStatus.textContent = '';
+}
+
+function showMediaResult(item, index) {
+  const name = element('strong', item.label, {id: `media-item-name-${index}`});
+  const feedback = element('small', '', {id: `media-item-feedback-${index}`, class: 'media-item-feedback'});
+  const box = element('input', '', {type: 'checkbox', 'aria-labelledby': name.id,
+    'aria-describedby': feedback.id});
+  const label = element('label', '', {class: 'media-choice'});
+  const detail = element('span', '', {class: 'media-choice-detail'});
+  const preview = item.preview ? photo(item.preview, '') : element('span', item.kind === 'video' ? '视频' : '照片', {class: 'media-choice-placeholder', 'aria-hidden': 'true'});
+  detail.append(name, feedback);
+  label.append(box, preview, detail);
+  const row = element('li');
+  row.append(label);
+  box.onchange = syncMediaControls;
+  return {...item, box, row, feedback};
+}
+
+$('media-open').onclick = () => mediaDialog.showModal();
+mediaText.oninput = resetMediaResults;
+$('media-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const text = mediaText.value.trim();
+  if (mediaBusy || !text) return;
+  resetMediaResults();
+  mediaBusy = true;
+  syncMediaControls();
+  mediaStatus.textContent = '正在解析抖音作品…';
+  try {
+    const {token, title, author, folder, items} = await updatePhoto('media/parse', {text});
+    mediaToken = token;
+    mediaFolder = folder;
+    mediaItems = items.map(showMediaResult);
+    $('media-work-title').textContent = title;
+    $('media-author').textContent = author;
+    $('media-folder').textContent = '保存到 ' + folder;
+    $('media-items').replaceChildren(...mediaItems.map((item) => item.row));
+    $('media-results').hidden = !mediaItems.length;
+    mediaStatus.textContent = mediaItems.length ? `找到 ${mediaItems.length} 个文件，请勾选要下载的文件。` : '没有可下载的视频或照片。';
+  } catch (error) {
+    mediaStatus.textContent = error.message || '暂时无法解析作品。';
+  } finally {
+    mediaBusy = false;
+    syncMediaControls();
+  }
+};
+
+mediaSelectAll.onclick = () => {
+  const available = mediaItems.filter(mediaItemAvailable);
+  const checked = available.some((item) => !item.box.checked);
+  for (const item of available) item.box.checked = checked;
+  syncMediaControls();
+};
+
+mediaSave.onclick = async () => {
+  const selected = mediaItems.filter((item) => item.box.checked && mediaItemAvailable(item));
+  if (mediaBusy || !mediaToken || !selected.length) return;
+  mediaBusy = true;
+  syncMediaControls();
+  mediaStatus.textContent = `正在保存 ${selected.length} 个文件…`;
+  try {
+    const {items} = await updatePhoto('media/download', {token: mediaToken, items: selected.map((item) => item.id)});
+    const results = new Map(items.map((item) => [item.id, item]));
+    const counts = {saved: 0, existing: 0, failed: 0};
+    for (const item of selected) {
+      const {status, error} = results.get(item.id) || {status: 'failed'};
+      item.result = status;
+      counts[status] += 1;
+      if (mediaItemAvailable(item)) {
+        item.feedback.textContent = '保存失败 · ' + (error || '请重试。');
+      } else {
+        item.feedback.textContent = status === 'saved' ? '已保存' : '已在底片';
+        item.box.checked = false;
+      }
+      item.feedback.dataset.result = status;
+    }
+    const summary = `已保存 ${counts.saved} 个，已存在 ${counts.existing} 个，失败 ${counts.failed} 个。`;
+    mediaStatus.textContent = summary + (counts.failed ? '失败的文件仍为勾选状态，可再次下载。' : '');
+    if (!mediaDialog.open) announce(summary);
+    if (counts.saved || counts.existing) {
+      if (workflowStage() === 'negatives') loadWorkflow('negatives', 1);
+      else loadWorkflow();
+    }
+  } catch (error) {
+    mediaStatus.textContent = error.message || '暂时无法下载，请重试。';
+    if (!mediaDialog.open) announce(mediaStatus.textContent);
+  } finally {
+    mediaBusy = false;
+    syncMediaControls();
+  }
+};
+
+mediaViewFiles.onclick = () => {
+  const folders = workflowFolders.negatives;
+  folders.clear();
+  folders.add(mediaFolder);
+  mediaDialog.close();
+  loadWorkflow('negatives', 1);
+};
+
 function renderApproval(scope, action, cards, items, makeCard, payloadFor, reload) {
   const tools = $(scope + '-approval');
   const entries = [];
@@ -1401,7 +1536,7 @@ async function loadWorkflow(stage, page = workflowPages[stage], refreshCounts = 
     if (!stage || token !== workflowRequest || workflowStage() !== stage) return;
     workflowPages[stage] = result.page;
     const total = result.total ?? result.counts[stage];
-    $('count').textContent = total + ' 张';
+    $('count').textContent = total + (stage === 'negatives' ? ' 个文件' : ' 张');
     if (stage === 'draft') {
       renderApproval('workflow', 'archive', $('workflow-cards'), result.items,
         (item) => workflowCard(stage, item), archiveApproval, () => loadWorkflow(stage));
@@ -1409,13 +1544,14 @@ async function loadWorkflow(stage, page = workflowPages[stage], refreshCounts = 
       $('workflow-cards').replaceChildren(...result.items.map((item) => workflowCard(stage, item)));
     }
     if (!result.items.length) {
-      $('workflow-cards').textContent = total ? '本页没有可显示的照片。' : '没有匹配的照片。';
+      const kind = stage === 'negatives' ? '文件' : '照片';
+      $('workflow-cards').textContent = total ? `本页没有可显示的${kind}。` : `没有匹配的${kind}。`;
     }
     indicator.textContent = total ? '第 ' + result.page + ' / ' + result.pages + ' 页' : '';
     $('workflow-prev').disabled = result.page <= 1;
     $('workflow-next').disabled = result.page >= result.pages;
   } catch {
-    if (stage && token === workflowRequest && workflowStage() === stage) indicator.textContent = '暂时无法读取照片。';
+    if (stage && token === workflowRequest && workflowStage() === stage) indicator.textContent = stage === 'negatives' ? '暂时无法读取底片。' : '暂时无法读取照片。';
     else if (!stage && countsToken === countRequest) {
       for (const badge of $('workflow-nav').querySelectorAll('[data-count]')) badge.textContent = '—';
     }
@@ -1483,6 +1619,7 @@ async function archiveWorkflowPhoto(control, item, done = () => {}, error = anno
 }
 
 function workflowCard(stage, item) {
+  if (stage === 'negatives' && item.kind === 'video') return videoCard(item);
   if (stage === 'draft') {
     const card = reviewListCard('draft', item);
     card.append(button('制作素材', () => openImport('derive', item)));
@@ -1511,6 +1648,38 @@ function workflowCard(stage, item) {
   }));
   return card;
 }
+
+const videoDialog = $('video-preview');
+const videoPlayer = $('video-preview-player');
+const videoStatus = $('video-preview-status');
+
+function videoCard(item) {
+  const name = item.title || item.name;
+  const card = element('article', '', {class: 'card archive-card video-card'});
+  const open = button('播放视频', () => {
+    $('video-preview-title').textContent = name;
+    const download = $('video-preview-download');
+    download.href = item.url;
+    download.download = item.name;
+    videoStatus.hidden = true;
+    videoPlayer.src = item.url;
+    videoDialog.showModal();
+    videoPlayer.play().catch(() => {});
+  }, {class: 'video-card-open', 'aria-label': '播放视频 ' + name});
+  if (item.poster) open.prepend(photo(item.poster, ''));
+  card.append(open, element('span', name));
+  const group = item.id.split('/').slice(1, -1).join(' / ');
+  if (group) card.append(element('span', group));
+  card.append(element('a', '下载视频', {href: item.url, download: item.name}));
+  return card;
+}
+
+videoPlayer.onerror = () => { videoStatus.hidden = !videoDialog.open; };
+videoDialog.onclose = () => {
+  videoPlayer.pause();
+  videoPlayer.removeAttribute('src');
+  videoPlayer.load();
+};
 
 function refreshMaterial(id) {
   if (id.startsWith((materialFolder || '素材库') + '/')) {

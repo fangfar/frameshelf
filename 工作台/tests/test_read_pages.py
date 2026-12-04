@@ -46,8 +46,8 @@ class LibraryReads(unittest.TestCase):
         query = {'stage': ['negatives'], 'page': ['2']}
         full = workflow(query)
         self.assertEqual(full.pop('counts')['original'], 1)
-        scan = Mock(wraps=self.app['photo_paths'])
-        with patch.dict(workflow.__globals__, photo_paths=scan):
+        scan = Mock(wraps=self.app['workflow_paths'])
+        with patch.dict(workflow.__globals__, workflow_paths=scan):
             self.assertEqual(workflow({**query, 'counts': ['0']}), full)
             scan.assert_called_once_with(self.root / '底片')
 

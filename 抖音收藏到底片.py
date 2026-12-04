@@ -6,13 +6,14 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
 from playwright.sync_api import sync_playwright
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+
+from douyin_common import dom_author, dom_images, dom_video, meta_info, page_title, safe_text
 
 try:
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -33,69 +34,6 @@ HEADERS = dy.HEADERS
 
 def log(message):
     print(message, flush=True)
-
-
-def safe_text(value):
-    return str(value or '').encode('utf-8', 'replace').decode('utf-8')
-
-
-def meta_info(page):
-    try:
-        content = page.eval_on_selector('meta[name="description"]', 'el => el.content') or ''
-    except Exception:
-        content = ''
-    match = re.search(r' - (.+?)于(\d{8})发布在抖音', content)
-    author = safe_text(match.group(1).strip()) if match else ''
-    date = ''
-    if match:
-        date = f'{match.group(2)[:4]}-{match.group(2)[4:6]}-{match.group(2)[6:]}'
-    return author, date, content
-
-
-def page_title(page):
-    return safe_text(re.sub(r'\s*-\s*抖音\s*$', '', page.title()).strip())
-
-
-def dom_author(page):
-    try:
-        text = page.eval_on_selector('[data-e2e="user-info"]', 'el => el.innerText') or ''
-    except Exception:
-        text = ''
-    return safe_text(next((line.strip() for line in text.splitlines() if line.strip()), ''))
-
-
-def dom_images(page):
-    urls = page.eval_on_selector_all(
-        'img[src*="aweme-images"]',
-        'els => els.map(e => e.currentSrc || e.src)')
-    seen, result = set(), []
-    for url in urls:
-        host = (urlsplit(url).hostname or '').lower()
-        if not host.endswith(('.douyinpic.com', '.byteimg.com')):
-            continue
-        match = re.search(r'/tos-cn-i-[^/]+/([^~?]+)', url)
-        key = match.group(1) if match else url.split('?')[0]
-        if key not in seen:
-            seen.add(key)
-            result.append(url)
-    return result
-
-
-def dom_video(page):
-    for _ in range(10):
-        videos = page.eval_on_selector_all(
-            'video',
-            'els => els.map(e => ({src: e.currentSrc || e.src, w: e.videoWidth, h: e.videoHeight}))')
-        for video in videos:
-            src = video.get('src') or ''
-            if src.startswith('https://') and 'douyinvod.com' in src:
-                return src
-        try:
-            page.evaluate('document.querySelector("video") && document.querySelector("video").play().catch(() => {})')
-        except Exception:
-            pass
-        page.wait_for_timeout(1000)
-    return ''
 
 
 def download(session, context, url, path, is_video):
