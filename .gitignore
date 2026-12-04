@@ -33,3 +33,19 @@ Thumbs.db
 
 # 本地生成的图片索引
 /图片索引.md
+
+# 私有协作文件、盘点与本地设置
+/AGENTS.md
+/协作记录.md
+/人物资产四视图盘点.md
+/历史照片迁移盘点.md
+/摄影参考分类与生图提示调研.md
+/素材标准.md
+/.agents/
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks
+*.bundle

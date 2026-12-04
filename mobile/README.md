@@ -37,3 +37,7 @@ Windows 登录启动入口运行 `mobile/tools/sync_desktop_library.py`。同步
 ## 构建源码
 
 `mobile/` 可以用 Android Studio 打开，使用 JDK 17、Android SDK 34 和 Gradle 8.7。命令行在该目录运行 `gradle assembleDebug`，产物在 `build/outputs/apk/debug/`。若要覆盖安装已有测试版，需使用同一签名密钥。
+
+## 局域网下载
+
+在可信 Wi-Fi 下运行 python mobile/tools/serve_mobile_downloads.py，手机访问电脑的局域网 IP 和端口 8789。此工具只提供 mobile/导出/ 下的 APK 和 ZIP，请只把要分享的安装包和素材包放在这里。用完按 Ctrl+C 停止。
