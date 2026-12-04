@@ -3,7 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from unittest.mock import Mock, patch
 
@@ -32,6 +32,30 @@ class Response(io.BytesIO):
 
 
 class WorkbenchMedia(unittest.TestCase):
+    def test_proxy_rejection_is_reported_after_recognizing_share_text(self):
+        short = 'https://v.douyin.com/-AbCdEf123/'
+        error = URLError(OSError('Tunnel connection failed: 403 Forbidden'))
+        with (patch.object(media, 'open_public', side_effect=error) as request,
+              patch.object(media, 'resolve_browser') as browser):
+            with self.assertRaisesRegex(ValueError, '已识别抖音链接.*网络代理.*403'):
+                media.resolve(f'3.53 Yzg:/ 示例作品！ {short} 复制此链接，打开抖音。')
+        self.assertEqual(request.call_args.args[0], short)
+        browser.assert_not_called()
+
+    def test_browser_detail_response_supplies_video_without_a_dom_url(self):
+        page = Mock(url=POST_URL)
+        page.content.return_value = '<title>示例作品</title><video src="blob:placeholder"></video>'
+        wrong = {'aweme_detail': {'aweme_id': '88888888', 'video': {'play_addr': {'url_list': [VIDEO_URL]}}}}
+        matching = {'aweme_detail': {'aweme_id': POST_ID, 'desc': '示例作品',
+                    'video': {'play_addr': {'url_list': [VIDEO_URL]}, 'cover': {'url_list': [PHOTO_URL]}}}}
+        result = media.browser_work(page, ('video', POST_ID), (wrong, matching))
+        self.assertEqual([item['url'] for item in result['items']], [VIDEO_URL, PHOTO_URL])
+        page.eval_on_selector_all.assert_not_called()
+
+    def test_cover_without_media_does_not_end_parse(self):
+        data = {'aweme_detail': {'aweme_id': POST_ID, 'video': {'cover': {'url_list': [PHOTO_URL]}}}}
+        self.assertIsNone(media.parse_work_page('<title>只有封面</title>', ('video', POST_ID), (data,)))
+
     def test_normalizes_supported_video_links(self):
         cases = {
             'https://bilibili.com/video/BV1GJ411x7h7?p=2&tracking=1': 'https://www.bilibili.com/video/BV1GJ411x7h7?p=2',
@@ -94,6 +118,35 @@ class WorkbenchMedia(unittest.TestCase):
         self.assertEqual((result['source'], result['author'], result['title']), (POST_URL, '示例作者', '示例视频'))
         self.assertEqual([(item['id'], item['url']) for item in result['items']], [('video', VIDEO_URL), ('cover', PHOTO_URL)])
 
+    def test_short_link_with_html_jump_resolves_slides(self):
+        short = 'https://v.douyin.com/AbCd12/'
+        slides = f'https://www.iesdouyin.com/share/slides/{POST_ID}/'
+        note = f'https://www.iesdouyin.com/share/note/{POST_ID}/'
+        item = {'aweme_id': POST_ID, 'images': [{'url_list': [PHOTO_URL]}]}
+        body = f'<script>window._ROUTER_DATA = {json.dumps({"item_list": [item]})};</script>'
+
+        def public_page(url, allowed, *_args, **kwargs):
+            self.assertTrue(allowed(url))
+            self.assertEqual(kwargs['user_agent'], media.SHARE_USER_AGENT)
+            if url == short:
+                return Response(f'<a href="https://example.com/video/{POST_ID}">unrelated</a><a href="{slides}">Continue</a>'.encode(), url)
+            return Response(body.encode() if url == slides else b'<title>Empty</title>', url)
+
+        with (patch.object(media, 'open_public', side_effect=public_page) as pages,
+              patch.object(media, 'resolve_browser') as browser):
+            result = media.resolve(short)
+        self.assertEqual(result['source'], f'https://www.douyin.com/note/{POST_ID}')
+        self.assertEqual([item['url'] for item in result['items']], [PHOTO_URL])
+        self.assertEqual([call.args[0] for call in pages.call_args_list], [short, note, slides])
+        browser.assert_not_called()
+
+    def test_recognizes_mobile_slides_and_desktop_modal_links(self):
+        self.assertEqual(media.work_url(f'https://www.iesdouyin.com/share/slides/{POST_ID}/'),
+                         f'https://www.douyin.com/note/{POST_ID}')
+        self.assertEqual(media.work_url(f'https://www.douyin.com/user/example?modal_id={POST_ID}'), POST_URL)
+        with self.assertRaisesRegex(ValueError, '作品本身'):
+            media.work_url('https://www.hellotik.app/zh/douyin')
+
     def test_photo_post_keeps_image_order_and_ignores_recommended_work(self):
         body = [{'aweme_id': '88888888', 'images': [{'url_list': [PHOTO_URL]}]},
                 {'aweme_id': POST_ID, 'images': [{'url_list': [PHOTO_URL]}, {'url_list': ['http://x.douyinpic.com/b.png']},
@@ -113,7 +166,7 @@ class WorkbenchMedia(unittest.TestCase):
             [{'source': 'https://other.douyinvod.com/video.mp4', 'poster': 'https://p3.douyinpic.com/other.png'},
              {'source': VIDEO_URL, 'poster': PHOTO_URL}],
         ]
-        def empty(url, *_):
+        def empty(url, *_, **kwargs):
             return Response(b'<title>Empty</title>', url)
 
         with (patch.object(media, 'open_public', side_effect=empty),

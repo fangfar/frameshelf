@@ -1,11 +1,12 @@
 import io
 import json
 import re
+import shutil
 from html.parser import HTMLParser
 from http.client import HTTPException
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from PIL import Image, ImageOps
@@ -24,8 +25,10 @@ PAGE_LIMIT = 8 * 1024 * 1024
 PHOTO_LIMIT = 30 * 1024 * 1024
 VIDEO_LIMIT = 256 * 1024 * 1024
 PIXEL_LIMIT = 40_000_000
-POST_PATH = re.compile(r'/(?:share/)?(video|note)/([0-9]{8,25})/?')
+POST_PATH = re.compile(r'/(?:share/)?(video|note|slides)/([0-9]{8,25})/?')
 SHORT_PATH = re.compile(r'/[A-Za-z0-9_-]{3,64}/?')
+SHARE_USER_AGENT = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) '
+                    'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1')
 SCRIPT_IDS = {'RENDER_DATA', '__NEXT_DATA__', 'SIGI_STATE', '_ROUTER_DATA', '__INITIAL_STATE__', 'SSR_HYDRATED_DATA'}
 SCRIPT_ASSIGNMENT = re.compile(r'\b(?:_ROUTER_DATA|__INITIAL_STATE__|SSR_HYDRATED_DATA)\s*=\s*')
 MEDIA_ERROR = '抖音媒体暂时无法读取，链接可能已过期。请重新解析后再试。'
@@ -50,10 +53,29 @@ def https_parts(url):
 
 def page_parts(url):
     parts = https_parts(url)
-    if parts and ((parts.hostname in PAGE_HOSTS and POST_PATH.fullmatch(parts.path))
-                  or (parts.hostname == SHORT_HOST and SHORT_PATH.fullmatch(parts.path))):
+    if parts and (douyin_post(parts) or (parts.hostname == SHORT_HOST and SHORT_PATH.fullmatch(parts.path))):
         return parts
     return None
+
+
+def douyin_post(parts):
+    if not parts or parts.hostname not in PAGE_HOSTS:
+        return None
+    match = POST_PATH.fullmatch(parts.path)
+    if match:
+        return 'note' if match[1] == 'slides' else match[1], match[2]
+    if parts.hostname in ('douyin.com', 'www.douyin.com') and (parts.path in ('', '/') or parts.path.startswith('/user/')):
+        identifiers = parse_qs(parts.query).get('modal_id', [])
+        if len(identifiers) == 1 and re.fullmatch(r'[0-9]{8,25}', identifiers[0]):
+            return 'video', identifiers[0]
+    return None
+
+
+def douyin_pages(post):
+    kind, post_id = post
+    share_kinds = ('note', 'slides', 'video') if kind == 'note' else ('video', 'note', 'slides')
+    return [*(f'https://www.iesdouyin.com/share/{share_kind}/{post_id}/' for share_kind in share_kinds),
+            f'https://www.douyin.com/{kind}/{post_id}']
 
 
 def work_url(text):
@@ -68,13 +90,13 @@ def work_url(text):
             if external:
                 urls.add(external)
             continue
-        post = POST_PATH.fullmatch(parts.path)
+        post = douyin_post(parts)
         if post:
-            urls.add(f'https://www.douyin.com/{post[1]}/{post[2]}')
+            urls.add(f'https://www.douyin.com/{post[0]}/{post[1]}')
         else:
             urls.add(urlunsplit(('https', SHORT_HOST, parts.path.rstrip('/') + '/', '', '')))
     if len(urls) != 1:
-        raise ValueError('请粘贴一条支持平台的作品链接或分享文案。')
+        raise ValueError('请粘贴一条作品本身的分享链接或分享文案，例如从抖音 App 点「复制链接」。')
     return urls.pop()
 
 
@@ -93,9 +115,9 @@ def external_cover(url, platform):
                               for name, _, hosts in video_sources.SITES.values() if name == platform for host in hosts))
 
 
-def open_public(url, allowed, accept, deadline, referer=None):
+def open_public(url, allowed, accept, deadline, referer=None, *, user_agent='Mozilla/5.0'):
     opener = build_opener(NoRedirect())
-    headers = {'Accept': accept, 'Accept-Encoding': 'identity', 'User-Agent': 'Mozilla/5.0'}
+    headers = {'Accept': accept, 'Accept-Encoding': 'identity', 'User-Agent': user_agent}
     if referer:
         headers['Referer'] = referer
     for _ in range(6):
@@ -170,7 +192,8 @@ def work_items(work):
     video = work.get('video')
     if not isinstance(video, dict):
         return []
-    playback = select_url(video.get('play_addr') or video.get('playAddr'), 'video')
+    playback = next((url for key in ('play_addr', 'playAddr', 'play_addr_h264', 'download_addr')
+                     if (url := select_url(video.get(key), 'video'))), '')
     if not playback and isinstance(video.get('bit_rate'), list):
         playback = next((url for rate in video['bit_rate'] if isinstance(rate, dict)
                          if (url := select_url(rate.get('play_addr'), 'video'))), '')
@@ -233,11 +256,33 @@ class WorkPage(HTMLParser):
         self.documents.append(document)
 
 
+class ShareRedirect(HTMLParser):
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.posts = set()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        target = attrs.get('href') if tag == 'a' else None
+        if tag == 'meta' and (attrs.get('http-equiv') or '').casefold() == 'refresh':
+            match = re.fullmatch(r'\s*\d+(?:\.\d+)?\s*;\s*url\s*=\s*(.+)', attrs.get('content') or '', re.IGNORECASE)
+            if match:
+                target = match[1].strip(' \t\"\'')
+        if target:
+            try:
+                parts = page_parts(urljoin(self.source, target))
+            except ValueError:
+                return
+            if post := douyin_post(parts):
+                self.posts.add(post)
+
+
 def label(value, length):
     return ' '.join(value.split())[:length] if isinstance(value, str) else ''
 
 
-def parse_work_page(html, post):
+def parse_work_page(html, post, documents=()):
     kind, post_id = post
     page = WorkPage()
     page.feed(html)
@@ -246,10 +291,10 @@ def parse_work_page(html, post):
     author_match = re.search(r' - (.{1,120}?)于[0-9]{8}发布在抖音', description)
     author = author_match[1] if author_match else page.meta.get('author')
     candidates = []
-    for document in page.documents:
+    for document in (*page.documents, *documents):
         for work in find_work(document, post_id):
             items = work_items(work)
-            if items:
+            if any(item['id'] != 'cover' for item in items):
                 nickname = work['author'].get('nickname') if isinstance(work.get('author'), dict) else None
                 candidates.append((items, work.get('desc') or title, nickname or author))
 
@@ -268,13 +313,12 @@ def parse_work_page(html, post):
             'title': label(title, 260) or '未命名作品', 'author': label(author, 100) or '未知作者', 'items': items}
 
 
-def browser_work(page, post):
-    parts = page_parts(page.url)
-    actual = POST_PATH.fullmatch(parts.path) if parts else None
-    if not actual or actual[2] != post[1]:
+def browser_work(page, post, documents=()):
+    actual = douyin_post(page_parts(page.url))
+    if not actual or actual[1] != post[1]:
         return None
-    kind, post_id = actual.groups()
-    result = parse_work_page(page.content(), (kind, post_id))
+    kind, post_id = actual
+    result = parse_work_page(page.content(), (kind, post_id), documents)
     if result:
         return result
     images = dom_images(page, allowed=lambda url: asset_url(url, 'photo')) if kind == 'note' else []
@@ -299,10 +343,11 @@ def browser_work(page, post):
 def resolve_browser(post):
     try:
         from playwright.sync_api import Error, sync_playwright
-    except ImportError:
-        return None
+    except ImportError as error:
+        raise ValueError('本机缺少 Playwright。请在启动工作台的 Python 环境中运行 python -m pip install playwright。') from error
 
     path = f'/{post[0]}/{post[1]}'
+    documents = []
 
     def route_public_resource(route):
         request = route.request
@@ -324,23 +369,46 @@ def resolve_browser(post):
             if response.status in (301, 302, 303, 307, 308):
                 route.abort()
             else:
+                if (len(documents) < 3 and response.status == 200 and parts.hostname in PAGE_HOSTS
+                        and parts.path.rstrip('/') == '/aweme/v1/web/aweme/detail'):
+                    try:
+                        body = response.body()
+                        if len(body) <= PAGE_LIMIT:
+                            document = json.loads(body)
+                            if next(find_work(document, post[1]), None):
+                                documents.append(document)
+                    except (ValueError, RecursionError, Error):
+                        pass
                 route.fulfill(response=response)
         finally:
             response.dispose()
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel='chrome')
+            for channel in ('chrome', 'msedge'):
+                try:
+                    browser = playwright.chromium.launch(channel=channel)
+                    break
+                except Error:
+                    continue
+            else:
+                executable = shutil.which('chromium') or shutil.which('chromium-browser')
+                try:
+                    browser = playwright.chromium.launch(executable_path=executable)
+                except Error as error:
+                    raise ValueError('未能启动本机 Chrome、Edge 或 Chromium，无法继续读取作品页面。') from error
             try:
                 page = browser.new_page(user_agent=USER_AGENT, locale='zh-CN', service_workers='block')
                 page.route('**/*', route_public_resource)
                 page.goto('https://www.douyin.com' + path, wait_until='domcontentloaded', timeout=12000)
-                page.wait_for_timeout(1500)
-                return browser_work(page, post)
+                until = monotonic() + 4
+                while not documents and monotonic() < until:
+                    page.wait_for_timeout(200)
+                return browser_work(page, post, documents)
             finally:
                 browser.close()
-    except Error:
-        return None
+    except Error as error:
+        raise ValueError('本机浏览器未能读取抖音作品页面。') from error
 
 
 def resolve(text):
@@ -361,39 +429,66 @@ def resolve(text):
                 raise ValueError('短链接没有指向公开作品，请试试作品页面的完整地址。')
         return video_sources.resolve(url, external_cover)
 
-    direct = POST_PATH.fullmatch(urlsplit(url).path)
-    candidates = [f'https://www.iesdouyin.com/share/{direct[1]}/{direct[2]}/', url] if direct else [url]
+    direct = douyin_post(page_parts(url))
+    candidates = douyin_pages(direct) if direct else [url]
     seen = set()
     deadline = monotonic() + 35
     reached = False
-    known_post = direct.groups() if direct else None
+    short_page_read = False
+    proxy_denied = False
+    rejected_status = None
+    known_post = direct
     for candidate in candidates:
         if candidate in seen:
             continue
         seen.add(candidate)
         output = io.BytesIO()
         try:
-            with open_public(candidate, page_parts, 'text/html', deadline) as response:
-                parts = page_parts(response.geturl())
-                post = POST_PATH.fullmatch(parts.path) if parts else None
-                if not post or (direct and post[2] != direct[2]):
+            with open_public(candidate, page_parts, 'text/html', deadline, user_agent=SHARE_USER_AGENT) as response:
+                final = response.geturl()
+                parts = page_parts(final)
+                post = douyin_post(parts)
+                if not parts or (known_post and post and post[1] != known_post[1]):
                     continue
-                known_post = post.groups()
-                seen.add(response.geturl())
-                candidates.extend((f'https://www.iesdouyin.com/share/{post[1]}/{post[2]}/',
-                                   f'https://www.douyin.com/{post[1]}/{post[2]}'))
+                seen.add(final)
                 copy_response(response, output, PAGE_LIMIT, deadline)
-        except (OSError, ValueError, HTTPException):
+        except (OSError, ValueError, HTTPException) as error:
+            if 'Tunnel connection failed: 403' in str(error):
+                proxy_denied = True
+            elif isinstance(error, HTTPError) and error.code in (401, 403, 429):
+                rejected_status = error.code
             continue
+        html = output.getvalue().decode('utf-8', 'replace')
+        if not post:
+            short_page_read = True
+            redirect = ShareRedirect(final)
+            redirect.feed(html)
+            if not known_post and len(redirect.posts) == 1:
+                known_post = redirect.posts.pop()
+                candidates.extend(douyin_pages(known_post))
+            continue
+        if not known_post:
+            known_post = post
+            candidates.extend(douyin_pages(post))
         reached = True
-        result = parse_work_page(output.getvalue().decode('utf-8', 'replace'), post.groups())
-        if result:
+        if result := parse_work_page(html, post):
             return {**result, 'platform': '抖音'}
-    if known_post and (result := resolve_browser(known_post)):
-        return {**result, 'platform': '抖音'}
+    browser_failure = ''
+    if known_post:
+        try:
+            if result := resolve_browser(known_post):
+                return {**result, 'platform': '抖音'}
+        except ValueError as error:
+            browser_failure = f' {error}'
     if reached:
-        raise ValueError('这个作品页面没有可下载的公开视频或照片，作品可能已下架或需要登录。')
-    raise ValueError('无法打开抖音作品，请确认链接仍有效，并检查电脑能否访问抖音。')
+        raise ValueError('已打开抖音作品页面，但没有获取到可下载的视频或照片。' + browser_failure)
+    if proxy_denied:
+        raise ValueError('已识别抖音链接，但当前网络代理拒绝访问抖音（HTTP 403）。')
+    if rejected_status:
+        raise ValueError(f'已识别抖音链接，但抖音页面请求被拒绝（HTTP {rejected_status}）。' + browser_failure)
+    if short_page_read and not known_post:
+        raise ValueError('已打开抖音短链，但未能取得作品地址。请在浏览器打开短链，再复制跳转后的作品链接。')
+    raise ValueError('已识别抖音链接，但无法打开作品页面。请检查电脑能否访问抖音。' + browser_failure)
 
 
 def transfer_asset(item, stream):
