@@ -1,0 +1,35 @@
+# 用户素材、交付件和工作台数据
+/底片/
+/素材库/
+/参考库/
+/工作台成图/
+/成图/
+/待审查原图/
+/待清理/
+/交付/
+/工作台数据/
+
+# 备份与同步缓存
+*.zip
+
+# 缓存与构建产物
+__pycache__/
+*.pyc
+*.lrdata/
+*.lrfprev
+*.lrmprev
+/mobile/build/
+/mobile/.gradle/
+/mobile/导出/
+/mobile/*.apk*
+/mobile/local.properties
+
+# 系统文件
+Thumbs.db
+.DS_Store
+
+# Qoder 会话产物
+/.qoder-credits/
+
+# 本地生成的图片索引
+/图片索引.md
