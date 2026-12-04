@@ -13,6 +13,9 @@
 *.zip
 
 # 缓存与构建产物
+/build/
+/dist/
+/FrameShelf.exe
 __pycache__/
 *.pyc
 *.lrdata/

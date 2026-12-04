@@ -32,6 +32,15 @@ class Response(io.BytesIO):
 
 
 class WorkbenchMedia(unittest.TestCase):
+    def test_packaged_extractor_runs_bundled_helper(self):
+        url = 'https://vimeo.com/1234567'
+        with (patch.object(video_sources.sys, 'frozen', True, create=True),
+              patch.object(video_sources.subprocess, 'run', return_value=Mock(returncode=0, stdout='{}')) as run):
+            self.assertEqual(video_sources.run_ytdlp(url, ['--dump-single-json'], 45), '{}')
+        command = run.call_args.args[0]
+        self.assertEqual(Path(command[0]), Path(video_sources.__file__).resolve().with_name('yt-dlp.exe'))
+        self.assertEqual(command[-2:], ['--', url])
+
     def test_normalizes_supported_video_links(self):
         cases = {
             'https://bilibili.com/video/BV1GJ411x7h7?p=2&tracking=1': 'https://www.bilibili.com/video/BV1GJ411x7h7?p=2',
